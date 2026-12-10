@@ -236,15 +236,20 @@ impl LocalContext {
         #[cfg(not(feature = "embed-binaries"))]
         crate::setup::resolve_runtime(self.config())?;
         launch_contract::validate_runtime_config(config, self.config()).await?;
+        // A new reservation's guest files were created empty by layout initialization.
+        let never_booted = matches!(preparation, StoragePreparation::New { .. });
         protected_state::prepare_launch(self, config, storage, preparation).await?;
         let runtime_storage = storage.clone();
         let scripts = config.spec.runtime.scripts.clone();
 
         tokio::task::spawn_blocking(move || {
             let runtime_dir = runtime_storage.join("runtime");
-            let guest_dir =
+            let guest_dir = if never_booted {
+                microsandbox_runtime::checkpoint::layout::new_guest_files(&runtime_dir)
+            } else {
                 microsandbox_runtime::checkpoint::layout::reset_guest_files(&runtime_dir)
-                    .map_err(MicrosandboxError::Runtime)?;
+            }
+            .map_err(MicrosandboxError::Runtime)?;
             let scripts_dir = guest_dir.join("scripts");
 
             std::fs::create_dir_all(runtime_storage.join("logs"))?;
@@ -385,6 +390,12 @@ impl LocalContext {
                 .any(|binding| binding.require_backing)
         }) {
             launch_contract::require_restore_backing(&resolved_runtime.msb_path).await?;
+        }
+        if let Some(restore) = &config.checkpoint_restore
+            && config.cached_eager_memory
+            && !restore.local_branch
+        {
+            launch_contract::require_cached_eager_memory(&resolved_runtime.msb_path).await?;
         }
         // Create already probed before replacing; a later start may use a different runtime.
         #[cfg(feature = "net")]
@@ -2716,7 +2727,7 @@ fn machine_cli_args(
         nested_virt: config.spec.resources.nested_virt,
         guest_clock: config.spec.runtime.guest_clock.unwrap_or_default(),
         fs_state_limit_bytes: local.config().fs_state_limit_override(),
-        memory_cache_dir: Some(local.cache_dir().join("memory")),
+        memory_cache_dir: Some(local.memory_cache_dir()),
         startup: startup_command(config),
         lifecycle: Lifecycle {
             max_duration_secs: config.spec.lifecycle.max_duration_secs,
@@ -2730,6 +2741,7 @@ fn machine_cli_args(
         },
         checkpoint_restore: config.checkpoint_restore.clone().map(|mut restore| {
             restore.forked = config.forked;
+            restore.cached_eager_memory = config.cached_eager_memory && !restore.local_branch;
             restore
         }),
         #[cfg(feature = "net")]
@@ -4876,6 +4888,7 @@ mod tests {
             unavailable_disks: Default::default(),
             local_branch: false,
             forked: false,
+            cached_eager_memory: false,
             closure: PathBuf::from("/tmp/checkpoint"),
             checkpoint_root:
                 "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into(),

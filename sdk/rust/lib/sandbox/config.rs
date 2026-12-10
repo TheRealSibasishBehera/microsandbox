@@ -357,6 +357,11 @@ pub struct SandboxConfig {
     #[serde(skip)]
     pub(crate) forked: bool,
 
+    /// Copy captured RAM from the verified local memory cache into private guest memory.
+    /// Transient like `forked`, with which it is mutually exclusive.
+    #[serde(skip)]
+    pub(crate) cached_eager_memory: bool,
+
     /// Transient checkpoint materialization policy selected by the caller.
     #[serde(skip)]
     pub(crate) snapshot_restore_mode: SnapshotRestoreMode,
@@ -896,6 +901,7 @@ impl SandboxConfig {
             }
             config.forked = false;
         }
+        config.cached_eager_memory = false;
         config.snapshot_restore_mode = SnapshotRestoreMode::Full;
         config.restore_resources = Default::default();
         config.resumed_from_full_snapshot = false;
@@ -1567,6 +1573,7 @@ impl Default for SandboxConfig {
             #[cfg(all(feature = "local", target_os = "linux"))]
             branch_memory: None,
             forked: false,
+            cached_eager_memory: false,
             snapshot_restore_mode: SnapshotRestoreMode::Full,
             external_mount_policy: microsandbox_types::ExternalMountRestorePolicy::Strict,
             restore_resources: Default::default(),
@@ -2678,6 +2685,7 @@ mod tests {
                     unavailable_disks: Default::default(),
                     local_branch: false,
                     forked: false,
+                    cached_eager_memory: false,
                     closure: PathBuf::from("/tmp/checkpoint"),
                     checkpoint_root:
                         "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"

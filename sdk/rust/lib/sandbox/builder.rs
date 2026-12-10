@@ -722,6 +722,14 @@ impl SandboxBuilder {
         self
     }
 
+    /// Restore a full snapshot by copying verified cached RAM into private guest memory.
+    ///
+    /// Requires a full snapshot restore and cannot be combined with copy-on-write memory.
+    pub(crate) fn cached_eager_memory(mut self) -> Self {
+        self.config.cached_eager_memory = Some(true);
+        self
+    }
+
     /// Set the runtime log level for the sandbox process.
     ///
     /// This controls the verbosity of the `msb machine` process.
@@ -2584,6 +2592,18 @@ impl SandboxBuilder {
             ));
         }
         #[cfg(feature = "local")]
+        if sandbox.cached_eager_memory
+            && (sandbox.forked
+                || sandbox.snapshot_restore_mode == SnapshotRestoreMode::DiskOnly
+                || (sandbox.checkpoint_restore.is_none()
+                    && sandbox.snapshot_archive_source.is_none()))
+        {
+            return Err(crate::MicrosandboxError::InvalidConfig(
+                "cached eager memory requires a full snapshot restore and cannot be combined with copy-on-write memory or disk_only"
+                    .into(),
+            ));
+        }
+        #[cfg(feature = "local")]
         if sandbox.checkpoint_restore.is_some()
             && sandbox.snapshot_restore_mode != SnapshotRestoreMode::DiskOnly
             && !sandbox.spec.patches.is_empty()
@@ -2967,6 +2987,7 @@ pub(crate) fn prepare_local_snapshot_restore(
                     unavailable_disks: Default::default(),
                     local_branch: false,
                     forked: false,
+                    cached_eager_memory: false,
                     closure,
                     checkpoint_root: state.checkpoint_root.clone(),
                     checkpoint_id: state.checkpoint_id.clone(),
@@ -7104,6 +7125,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cached_eager_memory_requires_full_restore_without_cow_memory() {
+        let restore = || microsandbox_runtime::launch::CheckpointRestoreConfig {
+            closure: "/owned/checkpoint".into(),
+            checkpoint_root: "blake3:captured-root".into(),
+            checkpoint_id: "captured".into(),
+            ..Default::default()
+        };
+        let restoring = || {
+            let mut builder = SandboxBuilder::new("cached-child")
+                .image("alpine")
+                .cached_eager_memory();
+            builder.config.checkpoint_restore = Some(restore());
+            builder
+        };
+        let mut builder = restoring();
+        let config = builder.config.clone().into_config();
+        builder.validate(&mut config.clone()).unwrap();
+        assert!(config.cached_eager_memory && !config.forked);
+
+        let fresh = SandboxBuilder::new("cached-boot")
+            .image("alpine")
+            .cached_eager_memory();
+        let cow = restoring().forked();
+        let mut disk_only = restoring();
+        disk_only.config.snapshot_restore_mode =
+            Some(crate::sandbox::config::SnapshotRestoreMode::DiskOnly);
+        for invalid in [fresh, cow, disk_only] {
+            let error = invalid.build().await.unwrap_err().to_string();
+            assert!(error.contains("cached eager memory"), "{error}");
+        }
+    }
+
+    #[tokio::test]
     async fn forked_restore_is_transient_and_requires_execution() {
         let mut builder = SandboxBuilder::new("forked-child").image("alpine").forked();
         builder.config.checkpoint_restore =
@@ -7115,6 +7169,7 @@ mod tests {
                 unavailable_disks: Default::default(),
                 local_branch: false,
                 forked: false,
+                cached_eager_memory: false,
                 closure: "/owned/checkpoint".into(),
                 checkpoint_root: "blake3:captured-root".into(),
                 checkpoint_id: "captured".into(),

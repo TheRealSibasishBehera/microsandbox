@@ -1084,6 +1084,16 @@ pub(crate) async fn require_restore_backing(path: &Path) -> MicrosandboxResult<(
     .await
 }
 
+/// Probe only when a full restore asks for eager memory from the verified memory cache.
+pub(crate) async fn require_cached_eager_memory(path: &Path) -> MicrosandboxResult<()> {
+    require_capability(
+        path,
+        |capabilities| capabilities.cached_eager_memory,
+        "cached eager memory restore",
+    )
+    .await
+}
+
 /// Probe only when an accept queue size is requested. `machine` runtimes that predate the field decode
 /// network JSON leniently and would drop it, leaving published ports on mio's 128.
 #[cfg(feature = "net")]
@@ -1440,6 +1450,29 @@ mod tests {
             "printf '%s' '{\"protocols\":[2],\"required_restore_backing\":\"true\"}'",
         );
         assert!(require_restore_backing(&malformed).await.is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cached_eager_memory_probe_refuses_runtimes_without_the_feature() {
+        let _fixture_guard = PROBE_FIXTURES.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let old = script(
+            dir.path(),
+            "old-capabilities",
+            "printf '%s' '{\"protocols\":[2,1],\"required_restore_backing\":true}'",
+        );
+        let error = require_cached_eager_memory(&old)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("cached eager memory"), "{error}");
+        let new = script(
+            dir.path(),
+            "new-capabilities",
+            "printf '%s' '{\"protocols\":[2,1],\"cached_eager_memory\":true}'",
+        );
+        require_cached_eager_memory(&new).await.unwrap();
     }
 
     #[cfg(all(unix, feature = "net"))]

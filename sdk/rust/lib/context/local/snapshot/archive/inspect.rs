@@ -112,6 +112,11 @@ impl SandboxConfig {
                         "copy-on-write memory requires a full snapshot restore".into(),
                     ));
                 }
+                if self.cached_eager_memory {
+                    return Err(MicrosandboxError::InvalidConfig(
+                        "cached eager memory requires a full snapshot restore".into(),
+                    ));
+                }
             }
             _ => {
                 return Err(MicrosandboxError::SnapshotIntegrity(
