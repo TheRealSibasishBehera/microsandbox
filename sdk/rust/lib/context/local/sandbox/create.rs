@@ -1148,6 +1148,8 @@ impl LocalContext {
             created_named_volumes.clone(),
         );
 
+        bind_restore_hostname(&mut config)?;
+
         // Persist the fully prepared config before launch. The recovery row remains armed
         // until all create-time validation and publication have succeeded.
         let write_db = db.write();
@@ -2767,6 +2769,20 @@ fn validate_snapshot_image_architecture(raw_config: &str) -> MicrosandboxResult<
     Ok(())
 }
 
+/// Carry an explicitly requested hostname into the full-restore envelope, which is persisted
+/// with the pending restore, so an interrupted activation still renames the guest.
+fn bind_restore_hostname(config: &mut SandboxConfig) -> MicrosandboxResult<()> {
+    let Some(restore) = config.checkpoint_restore.as_mut() else {
+        return Ok(());
+    };
+    if !config.restore_boot_overrides.hostname {
+        return Ok(());
+    }
+    validate_hostname(config.spec.runtime.hostname.as_deref())?;
+    restore.hostname = config.spec.runtime.hostname.clone();
+    Ok(())
+}
+
 /// Repoint only extracted child-owned paths after same-filesystem publication.
 /// Disk headers use relative basenames, so moving the whole directory preserves
 /// root and owned-volume chains without rewriting or copying their contents.
@@ -3465,6 +3481,7 @@ esac
             unavailable_disks: Default::default(),
             local_branch: false,
             forked: true,
+            hostname: None,
             closure: directory.path().join("pending-checkpoint"),
             checkpoint_root: "blake3:pending".into(),
             checkpoint_id: "pending".into(),
@@ -4250,6 +4267,7 @@ esac
             unavailable_disks: Default::default(),
             local_branch: false,
             forked: true,
+            hostname: None,
             closure: temp.path().join("checkpoint"),
             checkpoint_root: "blake3:pending".into(),
             checkpoint_id: "pending".into(),

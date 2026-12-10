@@ -386,6 +386,11 @@ impl LocalContext {
         }) {
             launch_contract::require_restore_backing(&resolved_runtime.msb_path).await?;
         }
+        if let Some(restore) = &config.checkpoint_restore
+            && restore.hostname.is_some()
+        {
+            launch_contract::require_restore_hostname(&resolved_runtime.msb_path).await?;
+        }
         // Create already probed before replacing; a later start may use a different runtime.
         #[cfg(feature = "net")]
         launch_contract
@@ -4876,6 +4881,7 @@ mod tests {
             unavailable_disks: Default::default(),
             local_branch: false,
             forked: false,
+            hostname: None,
             closure: PathBuf::from("/tmp/checkpoint"),
             checkpoint_root:
                 "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into(),

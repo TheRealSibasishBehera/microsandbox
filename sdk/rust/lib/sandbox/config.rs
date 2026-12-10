@@ -2678,6 +2678,7 @@ mod tests {
                     unavailable_disks: Default::default(),
                     local_branch: false,
                     forked: false,
+                    hostname: None,
                     closure: PathBuf::from("/tmp/checkpoint"),
                     checkpoint_root:
                         "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"

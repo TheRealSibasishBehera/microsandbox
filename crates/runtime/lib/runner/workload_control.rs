@@ -552,6 +552,7 @@ mod tests {
             GuestReady {
                 applied_security_profile: None,
                 restore_tcp_reset_version: None,
+                restore_hostname_version: None,
                 freeze_resources_version: None,
                 public: Ready::default(),
                 init_observation: Some(InitObservation::Builtin),

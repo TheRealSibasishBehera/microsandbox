@@ -506,6 +506,15 @@ impl BootParams {
         self.handoff_init.take()
     }
 
+    /// Copies the `/etc/hosts` inputs a restored guest reuses when it replaces its hostname.
+    pub(crate) fn restore_host_context(&self) -> crate::network::RestoreHostContext {
+        crate::network::RestoreHostContext {
+            host_alias: self.host_alias.clone(),
+            gateway_ipv4: self.net_ipv4.as_ref().map(|v4| v4.gateway),
+            gateway_ipv6: self.net_ipv6.as_ref().map(|v6| v6.gateway),
+        }
+    }
+
     /// Borrows the three `MSB_NET*` specs as a single bundle.
     pub(crate) fn network(&self) -> NetConfig<'_> {
         NetConfig {
