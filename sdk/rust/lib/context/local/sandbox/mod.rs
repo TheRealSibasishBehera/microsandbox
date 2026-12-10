@@ -2206,6 +2206,7 @@ mod tests {
             unavailable_disks: Default::default(),
             local_branch: false,
             forked: false,
+            cached_eager_memory: false,
             closure: home.path().join("checkpoint"),
             checkpoint_root: "pending".into(),
             checkpoint_id: "pending".into(),

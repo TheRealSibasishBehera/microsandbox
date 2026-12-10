@@ -137,6 +137,11 @@ pub struct LaunchCapabilities {
     /// Older runtimes omit this capability.
     #[serde(default)]
     pub restored_exec_limits: bool,
+
+    /// A full restore can write eager private RAM from the verified host memory cache.
+    /// Older runtimes omit this capability and reject the restore field.
+    #[serde(default)]
+    pub cached_eager_memory: bool,
 }
 
 /// Hidden CLI handoff describing the metrics slot the host reserved for this sandbox.
@@ -348,6 +353,10 @@ pub struct CheckpointRestoreConfig {
     /// Require private CoW memory rather than eager restoration.
     /// Kept inside the strict restore contract: an unsupported mode must not become a boot.
     pub forked: bool,
+    /// Write eager private RAM from the verified memory cache instead of re-reading and
+    /// re-hashing closure objects. Pages are copied, never shared; exclusive with `forked`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cached_eager_memory: bool,
     /// Path to the complete eager checkpoint closure.
     pub closure: PathBuf,
     /// Expected algorithm-qualified composite checkpoint root.
@@ -552,6 +561,12 @@ impl LaunchConfig {
                             .into(),
                     );
                 }
+                if restore.cached_eager_memory && (restore.forked || restore.local_branch) {
+                    return Err(
+                        "cached eager memory cannot be combined with copy-on-write memory or a local branch"
+                            .into(),
+                    );
+                }
                 if config.startup.is_some() {
                     return Err("restore cannot execute a fresh startup command".into());
                 }
@@ -651,6 +666,7 @@ mod tests {
                 unavailable_disks: Default::default(),
                 local_branch: false,
                 forked: true,
+                cached_eager_memory: false,
                 closure: "/owned/child/restore".into(),
                 checkpoint_root: "blake3:captured-root".into(),
                 checkpoint_id: "captured".into(),
@@ -725,6 +741,28 @@ mod tests {
         request["checkpoint_restore"]["forked"] = true.into();
         request["execution"] = "boot".into();
         assert!(decode(request).is_err());
+    }
+
+    #[test]
+    fn cached_eager_memory_is_strict_and_absent_by_default() {
+        let encoded = restore_request();
+        let fields = encoded["checkpoint_restore"].as_object().unwrap();
+        assert!(!fields.contains_key("cached_eager_memory"));
+
+        let mut request = restore_request();
+        request["checkpoint_restore"]["cached_eager_memory"] = true.into();
+        assert!(decode(request.clone()).is_err(), "exclusive with forked");
+        request["checkpoint_restore"]["forked"] = false.into();
+        assert!(
+            decode(request.clone())
+                .unwrap()
+                .checkpoint_restore
+                .unwrap()
+                .cached_eager_memory
+        );
+        request["checkpoint_restore"]["local_branch"] = true.into();
+        request["checkpoint_restore"]["checkpoint_root"] = "".into();
+        assert!(decode(request).is_err(), "exclusive with local_branch");
     }
 
     #[test]

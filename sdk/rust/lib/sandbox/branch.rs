@@ -508,7 +508,7 @@ pub(crate) async fn capture_child(
         )
         .await;
     }
-    reclaim_abandoned_memory(&local.cache_dir().join("memory"));
+    reclaim_abandoned_memory(&local.memory_cache_dir());
     let record_integrity = source.record_integrity;
     // Child reservation precedes capture; source transition ownership now excludes restart or
     // replacement until the exact selected generation has handed off its state.
@@ -522,10 +522,8 @@ pub(crate) async fn capture_child(
     let id = format!("branch_{:032x}", rand::random::<u128>());
     // Acquired before publication: source exit or another capture cannot create an unpinned
     // eviction window before this caller opens the completed memory file.
-    let _handoff = microsandbox_runtime::checkpoint::LocalMemory::reserve(
-        &local.cache_dir().join("memory"),
-        &id,
-    )?;
+    let _handoff =
+        microsandbox_runtime::checkpoint::LocalMemory::reserve(&local.memory_cache_dir(), &id)?;
 
     let reservation_path = child.join(".branch-reservation");
     let reservation_id = id.clone();
@@ -544,7 +542,7 @@ pub(crate) async fn capture_child(
         record_integrity,
         branch_id: id.clone(),
         child_name: config.spec.name.clone(),
-        memory_cache_dir: local.cache_dir().join("memory"),
+        memory_cache_dir: local.memory_cache_dir(),
     };
     #[cfg(target_os = "linux")]
     let memory = Some(microsandbox_runtime::memory_handoff::create()?);
@@ -556,7 +554,7 @@ pub(crate) async fn capture_child(
         record_integrity,
         branch_id: id.clone(),
         child_name: config.spec.name.clone(),
-        memory_cache_dir: local.cache_dir().join("memory"),
+        memory_cache_dir: local.memory_cache_dir(),
         backing: None,
     };
     #[cfg(not(target_os = "linux"))]
@@ -759,6 +757,7 @@ async fn adopt_capture(
         unavailable_disks: Default::default(),
         local_branch: true,
         forked: true,
+        cached_eager_memory: false,
         closure,
         checkpoint_root: String::new(),
         checkpoint_id: state.id.clone(),

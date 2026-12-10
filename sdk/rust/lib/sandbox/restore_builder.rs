@@ -432,6 +432,15 @@ impl RestoreBuilder {
         self
     }
 
+    /// Restore captured RAM by copying it from the verified local memory cache into private
+    /// guest memory. Later restores of the same snapshot skip re-reading and re-verifying
+    /// its objects, while each sandbox still owns all of its pages. Cannot be combined with
+    /// [`Self::cow_memory`] or [`Self::disk_only`].
+    pub fn cached_eager_memory(mut self) -> Self {
+        self.inner = self.inner.cached_eager_memory();
+        self
+    }
+
     /// Deprecated spelling for copy-on-write memory during full-snapshot restore.
     #[deprecated(note = "use cow_memory instead")]
     pub fn forked(self) -> Self {
@@ -854,6 +863,16 @@ mod tests {
                 .validate_scope(SnapshotScope::Full, SnapshotRestoreMode::Full)
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn cached_eager_memory_is_a_transient_launch_flag() {
+        let ordinary = Sandbox::restore("saved").name("child");
+        assert!(!config(&ordinary).cached_eager_memory);
+        let cached = ordinary.cached_eager_memory();
+        assert!(config(&cached).cached_eager_memory);
+        assert!(!config(&cached).forked);
+        assert!(!config(&cached).clone_for_persistence().cached_eager_memory);
     }
 
     #[test]

@@ -220,13 +220,14 @@ pub async fn create_qcow2_overlay(
         let _ = std::fs::remove_file(&temporary);
         return Err(error.into());
     }
-    // Windows requires write access for `FlushFileBuffers`, which backs `sync_all`. Reopen the
-    // completed image read-write so the same durability fence works on every supported host.
+    // The rename below must never publish a header whose bytes or length are not yet durable.
+    // `sync_data` flushes both, skipping only timestamps. Windows maps it to `FlushFileBuffers`,
+    // which needs write access, so reopen the completed image read-write on every host.
     let sync_result = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
         .open(&temporary)
-        .and_then(|file| file.sync_all());
+        .and_then(|file| file.sync_data());
     if let Err(error) = sync_result {
         let _ = std::fs::remove_file(&temporary);
         return Err(error.into());

@@ -16,6 +16,13 @@ use microsandbox_image::checkpoint::{
 use super::object_pipeline::{ObjectPipelineTiming, consume_verified_objects};
 
 //--------------------------------------------------------------------------------------------------
+// Constants
+//--------------------------------------------------------------------------------------------------
+
+/// Largest portable memory object a cache reader may load and verify.
+pub const MAX_MEMORY_OBJECT_BYTES: u64 = 32 * 1024 * 1024;
+
+//--------------------------------------------------------------------------------------------------
 // Types
 //--------------------------------------------------------------------------------------------------
 
@@ -146,7 +153,7 @@ impl MemoryCache {
     }
 
     /// Prepare a durable restore backing with bounded parallel verification and reusable buffers.
-    /// Readers must enforce the 32 MiB portable memory-object bound and return verified bytes.
+    /// Readers must enforce [`MAX_MEMORY_OBJECT_BYTES`] and return verified bytes.
     pub fn materialize_parallel(
         &self,
         manifest: &MemoryManifest,

@@ -674,6 +674,12 @@ impl TryFrom<SandboxConfig> for CloudCreateBody {
                 UnsupportedReason::ConfigField("forked"),
             ));
         }
+        if config.cached_eager_memory {
+            return Err(MicrosandboxError::unsupported(
+                Operation::SandboxCreate,
+                UnsupportedReason::ConfigField("cached_eager_memory"),
+            ));
+        }
         if config.replace_existing {
             return Err(MicrosandboxError::unsupported(
                 Operation::SandboxCreate,
@@ -1004,6 +1010,9 @@ fn reject_dropped_cloud_create_fields(config: &SandboxConfig) -> MicrosandboxRes
     // could report success after booting a different kind of sandbox.
     if config.forked {
         return Err(unsupported("forked"));
+    }
+    if config.cached_eager_memory {
+        return Err(unsupported("cached_eager_memory"));
     }
     if config.snapshot_restore_mode == crate::sandbox::config::SnapshotRestoreMode::DiskOnly {
         return Err(unsupported("disk_only"));
