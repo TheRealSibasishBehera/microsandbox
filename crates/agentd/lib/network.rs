@@ -9,8 +9,35 @@ use crate::config::NetConfig;
 use crate::error::AgentdResult;
 
 //--------------------------------------------------------------------------------------------------
+// Types
+//--------------------------------------------------------------------------------------------------
+
+/// Boot-time `/etc/hosts` inputs retained so a restore can replace the hostname
+/// without dropping the host alias written at boot.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RestoreHostContext {
+    pub(crate) host_alias: Option<String>,
+    pub(crate) gateway_ipv4: Option<Ipv4Addr>,
+    pub(crate) gateway_ipv6: Option<Ipv6Addr>,
+}
+
+//--------------------------------------------------------------------------------------------------
 // Functions
 //--------------------------------------------------------------------------------------------------
+
+/// Replace the hostname of a restored guest, rewriting `/etc/hosts` with the
+/// boot-time host alias.
+pub(crate) fn apply_restore_hostname(
+    context: &RestoreHostContext,
+    hostname: &str,
+) -> AgentdResult<()> {
+    apply_hostname(
+        Some(hostname),
+        context.host_alias.as_deref(),
+        context.gateway_ipv4,
+        context.gateway_ipv6,
+    )
+}
 
 /// Set the guest hostname and provision `/etc/hosts`. Each argument is
 /// optional; omitted pieces are skipped.

@@ -1720,14 +1720,18 @@ impl AgentRelay {
     /// `core.ready`. This path resumes only the kernel and agentd, waits for the
     /// exact VM Generation ID acknowledgement, releases the captured workload
     /// latch over the private console path, and only then installs the cached
-    /// ready frame used by ordinary client handshakes.
+    /// ready frame used by ordinary client handshakes. A requested hostname is
+    /// applied by the guest before its workloads thaw.
     pub(crate) fn activate_restored(
         &mut self,
         vm: &msb_krun::VmControl,
         restored: &RestoredAgentState,
+        restore_hostname: Option<&str>,
         runtime_dir: &Path,
         startup_progress: &crate::startup_progress::StartupProgressCallback,
     ) -> RuntimeResult<()> {
+        // Refuse before resuming anything; the thaw repeats this check where it sends the name.
+        require_restore_hostname_support(restored, restore_hostname)?;
         let wait_paused_started = Instant::now();
         let paused = vm
             // Vm::enter still has to read RAM and restore CPU/device state. Storage
@@ -1813,7 +1817,7 @@ impl AgentRelay {
         self.install_restored_ready(restored)?;
         let ready_us = ready_started.elapsed().as_micros();
         let thaw_started = Instant::now();
-        self.thaw_restored_workload(restored)?;
+        self.thaw_restored_workload(restored, restore_hostname)?;
         let thaw_us = thaw_started.elapsed().as_micros();
         let activated_persist_started = Instant::now();
         persist_restore_activation(
@@ -1844,7 +1848,12 @@ impl AgentRelay {
         Ok(())
     }
 
-    fn thaw_restored_workload(&mut self, restored: &RestoredAgentState) -> RuntimeResult<()> {
+    fn thaw_restored_workload(
+        &mut self,
+        restored: &RestoredAgentState,
+        hostname: Option<&str>,
+    ) -> RuntimeResult<()> {
+        require_restore_hostname_support(restored, hostname)?;
         let mode = if restored.ready.restore_tcp_reset_version == Some(1) {
             WorkloadThawMode::RestoreResetTcp
         } else {
@@ -1874,6 +1883,7 @@ impl AgentRelay {
             &WorkloadThaw {
                 attempt_id: restored.attempt_id.clone(),
                 mode,
+                hostname: hostname.map(str::to_string),
             },
         )
         .map_err(|error| RuntimeError::Custom(format!("encode restored workload thaw: {error}")))?;
@@ -2567,6 +2577,19 @@ fn drain_restored_bulk(shared: &ConsoleSharedState, input: &mut BytesMut) -> Run
         }
     }
     Ok(decoded_bytes)
+}
+
+/// An older guest would resume under the captured hostname; never thaw it silently.
+fn require_restore_hostname_support(
+    restored: &RestoredAgentState,
+    hostname: Option<&str>,
+) -> RuntimeResult<()> {
+    if hostname.is_some() && restored.ready.restore_hostname_version != Some(1) {
+        return Err(RuntimeError::Custom(
+            "restored guest cannot replace its hostname before thaw; recreate the full snapshot with an updated agent or restore without a hostname".into(),
+        ));
+    }
+    Ok(())
 }
 
 fn persist_restore_activation(
@@ -9369,6 +9392,7 @@ mod tests {
                 init_observation: None,
                 restore_tcp_reset_version: Some(1),
                 freeze_resources_version: None,
+                restore_hostname_version: None,
                 public: Ready {
                     boot_time_ns: 11,
                     init_time_ns: 22,
@@ -9387,9 +9411,9 @@ mod tests {
 
     #[tokio::test]
     async fn restored_workload_thaw_uses_private_attempt_scoped_exchange() {
-        for (version, expected_mode, policy) in [
-            (None, WorkloadThawMode::Restore, None),
-            (Some(2), WorkloadThawMode::Restore, None),
+        for (version, expected_mode, policy, hostname) in [
+            (None, WorkloadThawMode::Restore, None, None),
+            (Some(2), WorkloadThawMode::Restore, None, Some("tenant-a")),
             (
                 Some(1),
                 WorkloadThawMode::RestoreResetTcp,
@@ -9399,6 +9423,7 @@ mod tests {
                     output_limit: 1024 * 1024,
                     ..Default::default()
                 }),
+                None,
             ),
         ] {
             // Console capacity is now a byte budget, not a count of queued frames.
@@ -9409,6 +9434,7 @@ mod tests {
                 .unwrap();
             let mut restored = restored_agent("checkpoint-attempt");
             restored.ready.restore_tcp_reset_version = version;
+            restored.ready.restore_hostname_version = hostname.map(|_| 1);
             restored.ready.public.exec_limits = policy;
             relay.install_restored_ready(&restored).unwrap();
 
@@ -9437,6 +9463,14 @@ mod tests {
                 assert_eq!(
                     request.payload::<WorkloadThaw>().unwrap().attempt_id,
                     "checkpoint-attempt"
+                );
+                assert_eq!(
+                    request
+                        .payload::<WorkloadThaw>()
+                        .unwrap()
+                        .hostname
+                        .as_deref(),
+                    hostname
                 );
 
                 let mut response = Message::with_payload(
@@ -9468,7 +9502,7 @@ mod tests {
                 guest_shared.tx_wake.wake();
             });
 
-            relay.thaw_restored_workload(&restored).unwrap();
+            relay.thaw_restored_workload(&restored, hostname).unwrap();
             let advertised = codec::decode_message_frame(relay.ready_frame.as_ref().unwrap())
                 .unwrap()
                 .payload::<Ready>()
@@ -9477,6 +9511,29 @@ mod tests {
             guest.join().unwrap();
             assert!(shared.workload_control.admit(false, 100).unwrap());
             assert!(!shared.workload_control.admit(false, 1).unwrap());
+        }
+    }
+
+    #[tokio::test]
+    async fn restore_hostname_fails_closed_before_thaw_on_an_incapable_guest() {
+        for version in [None, Some(0), Some(2)] {
+            let shared = Arc::new(ConsoleSharedState::with_capacity(4096));
+            let sock_path = test_agent_endpoint("restore-hostname");
+            let mut relay = AgentRelay::new(&sock_path, Arc::clone(&shared))
+                .await
+                .unwrap();
+            let mut restored = restored_agent("checkpoint-attempt");
+            restored.ready.restore_hostname_version = version;
+            relay.install_restored_ready(&restored).unwrap();
+            let error = relay
+                .thaw_restored_workload(&restored, Some("tenant-a"))
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("hostname"), "{error}");
+            assert!(
+                shared.rx_ring.pop().is_none(),
+                "no thaw may reach the guest"
+            );
         }
     }
 
@@ -9710,7 +9767,7 @@ mod tests {
             tail
         });
         relay
-            .thaw_restored_workload(&restored_agent("bulk-cut"))
+            .thaw_restored_workload(&restored_agent("bulk-cut"), None)
             .unwrap();
         assert_eq!(relay.restored_input.control.as_ref(), guest.join().unwrap());
         assert!(!path.exists());
@@ -10705,6 +10762,7 @@ mod tests {
             &WorkloadThaw {
                 attempt_id: "fifo".into(),
                 mode: WorkloadThawMode::Continue,
+                hostname: None,
             },
         )
         .unwrap();
@@ -10783,6 +10841,7 @@ mod tests {
                         &WorkloadThaw {
                             attempt_id: "cancel".into(),
                             mode: WorkloadThawMode::Continue,
+                            hostname: None,
                         },
                     )
                     .unwrap(),

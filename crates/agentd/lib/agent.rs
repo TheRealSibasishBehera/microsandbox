@@ -59,6 +59,7 @@ use microsandbox_protocol::transport::{
 use crate::config::{AgentdConfig, scripts_path};
 use crate::error::{AgentdError, AgentdResult};
 use crate::fs::{FsReadSession, FsState, FsStreamSession, FsWriteSession};
+use crate::network::RestoreHostContext;
 use crate::process::ProcessManager;
 use crate::serial::{AGENT_BULK_PORT_NAME, AGENT_PORT_NAME, InputCharge, InputLane, InputWindow};
 use crate::session::{
@@ -161,7 +162,9 @@ struct AgentState {
     // Retain stdin/PTY and process registrations until inherited output readers finish.
     detached_sessions: HashMap<(u64, u32), ExecSession>,
     stdin_poll_offset: usize,
-    restored_attempt: Option<(String, WorkloadThawMode)>,
+    restored_attempt: Option<RestoredAttempt>,
+    restore_host: RestoreHostContext,
+    apply_restore_hostname: RestoreHostnameApplier,
     client_incarnations: HashMap<u32, ClientIncarnation>,
     bulk_input_budget: Arc<Semaphore>,
     sessions: HashMap<u32, ExecSession>,
@@ -173,6 +176,19 @@ struct AgentState {
     pending_bulk_finishes: HashMap<u32, BulkFinish>,
     fs: FsState,
 }
+
+/// Restore cleanup acknowledged for one transport cut. A duplicate thaw may
+/// acknowledge only the exact cleanup and hostname already applied.
+#[derive(Debug, PartialEq, Eq)]
+struct RestoredAttempt {
+    attempt_id: String,
+    mode: WorkloadThawMode,
+    hostname: Option<String>,
+}
+
+/// Applies a restore hostname inside the guest. Tests substitute a recorder so
+/// they never rename the host running the test.
+type RestoreHostnameApplier = fn(&RestoreHostContext, &str) -> AgentdResult<()>;
 
 /// Bounded command path for one filesystem bulk write, isolated from the control loop.
 struct FsBulkWriteWorker {
@@ -296,6 +312,8 @@ impl Default for AgentState {
             detached_sessions: HashMap::new(),
             stdin_poll_offset: 0,
             restored_attempt: None,
+            restore_host: RestoreHostContext::default(),
+            apply_restore_hostname: crate::network::apply_restore_hostname,
             client_incarnations: HashMap::new(),
             bulk_input_budget: Arc::new(Semaphore::new(BULK_INPUT_BYTE_CAPACITY)),
             sessions: HashMap::new(),
@@ -492,6 +510,7 @@ impl AgentReadBudget {
 ///
 /// - `boot_time_ns`: `CLOCK_BOOTTIME` at `main()` start (kernel boot duration).
 /// - `init_time_ns`: nanoseconds spent in `init::init()`.
+/// - `restore_host`: boot-time `/etc/hosts` inputs returned by `init::init()`.
 pub async fn run(
     boot_time_ns: u64,
     init_time_ns: u64,
@@ -499,6 +518,7 @@ pub async fn run(
     port_file: File,
     boot_console: BootConsoleState,
     bulk_port: Option<BoundBulkPort>,
+    restore_host: RestoreHostContext,
 ) -> AgentdResult<()> {
     let process_manager = ProcessManager::get()?;
     let mut process_manager_failure = process_manager.subscribe_failure()?;
@@ -521,7 +541,10 @@ pub async fn run(
     let mut serial_in_buf = BytesMut::from(boot_console.input.as_slice());
     let mut serial_out_buf = Vec::new();
 
-    let mut state = AgentState::default();
+    let mut state = AgentState {
+        restore_host,
+        ..AgentState::default()
+    };
     let mut workload = if handoff::is_pid_1() {
         WorkloadLatch::initialize()
     } else {
@@ -591,6 +614,7 @@ pub async fn run(
             init_observation: boot_console.init_observation,
             restore_tcp_reset_version: crate::network_reset::supported().then_some(1),
             freeze_resources_version: Some(1),
+            restore_hostname_version: Some(1),
         },
     )
     .map_err(|e| AgentdError::ExecSession(format!("encode ready: {e}")))?;
@@ -2850,6 +2874,26 @@ async fn handle_message_with_charge(
             let Some(request) = decode_payload_or_core_error::<WorkloadThaw>(&msg, out_buf)? else {
                 return Ok(());
             };
+            if let Some(hostname) = request.hostname.as_deref() {
+                let invalid = if request.mode == WorkloadThawMode::Continue {
+                    Some("hostname replacement requires a restore thaw".to_string())
+                } else {
+                    microsandbox_protocol::bootstrap::validate_nonempty_bootstrap_string(
+                        "restore hostname",
+                        hostname,
+                    )
+                    .err()
+                };
+                if let Some(reason) = invalid {
+                    encode_workload_error(
+                        &msg,
+                        &request.attempt_id,
+                        WorkloadLatchError::Conflict(reason),
+                        out_buf,
+                    )?;
+                    return Ok(());
+                }
+            }
             if state.pending_freeze.as_ref().is_some_and(|pending| {
                 pending
                     .payload::<WorkloadFreeze>()
@@ -2907,26 +2951,32 @@ async fn handle_message_with_charge(
                 return Ok(());
             }
             // A duplicate restore may arrive after workloads have already resumed.
-            // It may acknowledge only the cleanup mode actually performed for this cut.
-            if let Some((attempt, mode)) = &state.restored_attempt
-                && attempt == &request.attempt_id
-                && *mode != request.mode
+            // It may acknowledge only the cleanup mode and hostname actually applied for this cut.
+            if let Some(restored) = &state.restored_attempt
+                && restored.attempt_id == request.attempt_id
             {
-                encode_workload_error(
-                    &msg,
-                    &request.attempt_id,
-                    WorkloadLatchError::Conflict(
-                        "restore attempt already used a different thaw mode".into(),
-                    ),
-                    out_buf,
-                )?;
-                return Ok(());
+                let conflict = if restored.mode != request.mode {
+                    Some("restore attempt already used a different thaw mode")
+                } else if restored.hostname != request.hostname {
+                    Some("restore attempt already applied a different hostname")
+                } else {
+                    None
+                };
+                if let Some(conflict) = conflict {
+                    encode_workload_error(
+                        &msg,
+                        &request.attempt_id,
+                        WorkloadLatchError::Conflict(conflict.into()),
+                        out_buf,
+                    )?;
+                    return Ok(());
+                }
             }
             if request.mode != WorkloadThawMode::Continue
-                && !state
+                && state
                     .restored_attempt
                     .as_ref()
-                    .is_some_and(|(attempt, _)| attempt == &request.attempt_id)
+                    .is_none_or(|restored| restored.attempt_id != request.attempt_id)
             {
                 if let Err(error) = workload.require_frozen_attempt(&request.attempt_id) {
                     encode_workload_error(&msg, &request.attempt_id, error, out_buf)?;
@@ -2955,10 +3005,36 @@ async fn handle_message_with_charge(
                         return Ok(());
                     }
                 }
+                if let Some(hostname) = request.hostname.clone() {
+                    // Rename before any restored process runs, so none observes the template
+                    // hostname. Workloads remain frozen on failure and the thaw may be retried.
+                    let context = state.restore_host.clone();
+                    let apply = state.apply_restore_hostname;
+                    let result = tokio::task::spawn_blocking(move || apply(&context, &hostname))
+                        .await
+                        .map_err(|error| {
+                            AgentdError::ExecSession(format!("restore hostname worker: {error}"))
+                        })?;
+                    if let Err(error) = result {
+                        encode_workload_error(
+                            &msg,
+                            &request.attempt_id,
+                            WorkloadLatchError::Conflict(format!(
+                                "restore hostname failed; workloads remain frozen: {error}"
+                            )),
+                            out_buf,
+                        )?;
+                        return Ok(());
+                    }
+                }
                 // Delay client detachment until socket cleanup succeeds: a failed
                 // reset may be retried while the same transport cut is still frozen.
                 restore_client_state(state, root_session_tx).await?;
-                state.restored_attempt = Some((request.attempt_id.clone(), request.mode));
+                state.restored_attempt = Some(RestoredAttempt {
+                    attempt_id: request.attempt_id.clone(),
+                    mode: request.mode,
+                    hostname: request.hostname.clone(),
+                });
             }
             match workload.thaw(&request.attempt_id) {
                 Ok(()) => {
@@ -4854,6 +4930,7 @@ mod tests {
                 &WorkloadThaw {
                     attempt_id: attempt.into(),
                     mode,
+                    hostname: None,
                 },
             )
             .unwrap();
@@ -6677,6 +6754,7 @@ mod tests {
                 &WorkloadThaw {
                     attempt_id: attempt.into(),
                     mode,
+                    hostname: None,
                 },
             )
             .unwrap();
@@ -6731,6 +6809,7 @@ mod tests {
                     &WorkloadThaw {
                         attempt_id: "capture".into(),
                         mode: WorkloadThawMode::Restore,
+                        hostname: None,
                     },
                 )
                 .unwrap();
@@ -6759,6 +6838,140 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[tokio::test]
+    async fn restore_hostname_is_applied_once_before_thaw_and_fails_closed() {
+        static APPLIED: std::sync::Mutex<Vec<(RestoreHostContext, String)>> =
+            std::sync::Mutex::new(Vec::new());
+        fn record(context: &RestoreHostContext, hostname: &str) -> AgentdResult<()> {
+            APPLIED
+                .lock()
+                .unwrap()
+                .push((context.clone(), hostname.to_string()));
+            Ok(())
+        }
+        fn fail(_: &RestoreHostContext, _: &str) -> AgentdResult<()> {
+            Err(AgentdError::Init("read-only /etc".into()))
+        }
+
+        let context = RestoreHostContext {
+            host_alias: Some("host.microsandbox.internal".into()),
+            gateway_ipv4: Some(std::net::Ipv4Addr::new(10, 0, 0, 1)),
+            gateway_ipv6: None,
+        };
+        let mut state = AgentState {
+            restore_host: context.clone(),
+            apply_restore_hostname: fail,
+            ..AgentState::default()
+        };
+        let (mut sender, _output) = SessionOutputSender::channel();
+        let mut activity = ActivityTracker::new();
+        let heartbeat = heartbeat::HeartbeatControl::default();
+        let config = AgentdConfig {
+            exec_limits: None,
+            user: None,
+            security_profile: Default::default(),
+            default_cwd: None,
+            default_env: Vec::new(),
+            secret_env_keys: None,
+        };
+        let mut workload = crate::workload::tests::fake_latch();
+        workload.freeze("capture").unwrap();
+
+        let mut thaw = async |state: &mut AgentState,
+                              workload: &mut WorkloadLatch,
+                              mode: WorkloadThawMode,
+                              hostname: Option<&str>| {
+            let request = Message::with_payload(
+                MessageType::WorkloadThaw,
+                0,
+                &WorkloadThaw {
+                    attempt_id: "capture".into(),
+                    mode,
+                    hostname: hostname.map(str::to_string),
+                },
+            )
+            .unwrap();
+            let mut encoded = Vec::new();
+            handle_message(
+                request,
+                state,
+                &mut activity,
+                &mut sender,
+                &mut encoded,
+                &config,
+                workload,
+                &heartbeat,
+            )
+            .await
+            .unwrap();
+            decode_reply_skipping_credit(&mut BytesMut::from(encoded.as_slice())).t
+        };
+
+        // Malformed or misdirected names are rejected before any guest mutation.
+        for (mode, hostname) in [
+            (WorkloadThawMode::Restore, ""),
+            (WorkloadThawMode::Restore, "nul\0name"),
+            (WorkloadThawMode::Continue, "tenant-a"),
+        ] {
+            let reply = thaw(&mut state, &mut workload, mode, Some(hostname)).await;
+            assert_eq!(reply, MessageType::CoreError);
+            assert!(workload.is_frozen());
+            assert_eq!(state.restored_attempt, None);
+        }
+
+        // A failed rename keeps the restored workload frozen and retryable.
+        let reply = thaw(
+            &mut state,
+            &mut workload,
+            WorkloadThawMode::Restore,
+            Some("tenant-a"),
+        )
+        .await;
+        assert_eq!(reply, MessageType::CoreError);
+        assert!(workload.is_frozen());
+        assert_eq!(state.restored_attempt, None);
+
+        state.apply_restore_hostname = record;
+        let reply = thaw(
+            &mut state,
+            &mut workload,
+            WorkloadThawMode::Restore,
+            Some("tenant-a"),
+        )
+        .await;
+        assert_eq!(reply, MessageType::WorkloadThawed);
+        assert!(!workload.is_frozen());
+        assert_eq!(
+            *APPLIED.lock().unwrap(),
+            vec![(context.clone(), "tenant-a".to_string())]
+        );
+
+        // Duplicates acknowledge only the hostname already applied for this cut.
+        for (hostname, expected) in [
+            (Some("tenant-b"), MessageType::CoreError),
+            (None, MessageType::CoreError),
+            (Some("tenant-a"), MessageType::WorkloadThawed),
+        ] {
+            let reply = thaw(
+                &mut state,
+                &mut workload,
+                WorkloadThawMode::Restore,
+                hostname,
+            )
+            .await;
+            assert_eq!(reply, expected);
+        }
+        assert_eq!(APPLIED.lock().unwrap().len(), 1);
+        assert_eq!(
+            state.restored_attempt,
+            Some(RestoredAttempt {
+                attempt_id: "capture".into(),
+                mode: WorkloadThawMode::Restore,
+                hostname: Some("tenant-a".into()),
+            })
+        );
     }
 
     #[tokio::test]
@@ -6914,6 +7127,7 @@ mod tests {
                 &WorkloadThaw {
                     attempt_id: "stdin-cut".into(),
                     mode,
+                    hostname: None,
                 },
             )
             .unwrap();
