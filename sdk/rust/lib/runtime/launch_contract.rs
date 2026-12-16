@@ -740,9 +740,13 @@ pub(crate) async fn validate_runtime_config(
     let needs_restore_hostname = config.snapshot_restore_mode
         == crate::sandbox::config::SnapshotRestoreMode::Full
         && config.restore_boot_overrides.hostname;
+    let needs_cached_copy_memory =
+        config.restore_memory_mode == crate::sandbox::RestoreMemoryMode::CachedCopy;
     let needs_guard = needs_bindings || config.retained_exec_limits().is_some();
-    let needs_preinstall =
-        config.spec.resources.nested_virt == Some(true) || needs_guard || needs_restore_hostname;
+    let needs_preinstall = config.spec.resources.nested_virt == Some(true)
+        || needs_guard
+        || needs_restore_hostname
+        || needs_cached_copy_memory;
     let runtime = match crate::setup::resolve_runtime(global) {
         Ok(runtime) => runtime,
         #[cfg(feature = "embed-binaries")]
@@ -766,6 +770,9 @@ pub(crate) async fn validate_runtime_config(
     require_protected_guest_state(&runtime.msb_path).await?;
     if needs_restore_hostname {
         require_restore_hostname(&runtime.msb_path).await?;
+    }
+    if needs_cached_copy_memory {
+        require_cached_copy_memory(&runtime.msb_path).await?;
     }
     if needs_guard {
         let advertisement = capabilities(&runtime.msb_path).await?;
@@ -1101,6 +1108,16 @@ pub(crate) async fn require_restore_hostname(path: &Path) -> MicrosandboxResult<
         path,
         |capabilities| capabilities.restore_hostname,
         "hostname replacement during full restore",
+    )
+    .await
+}
+
+/// Probe only when a full restore asks to copy RAM from the verified memory cache.
+pub(crate) async fn require_cached_copy_memory(path: &Path) -> MicrosandboxResult<()> {
+    require_capability(
+        path,
+        |capabilities| capabilities.cached_copy_memory,
+        "cached copy memory restore",
     )
     .await
 }
@@ -1477,7 +1494,7 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn restore_hostname_probe_refuses_runtimes_without_the_feature() {
+    async fn warm_restore_probes_refuse_runtimes_without_the_feature() {
         let _fixture_guard = PROBE_FIXTURES.lock().await;
         let dir = tempfile::tempdir().unwrap();
         let old = script(
@@ -1490,12 +1507,18 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(error.contains("hostname replacement"), "{error}");
+        let error = require_cached_copy_memory(&old)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("cached copy memory"), "{error}");
         let new = script(
             dir.path(),
             "new-capabilities",
-            "printf '%s' '{\"protocols\":[2,1],\"restore_hostname\":true}'",
+            "printf '%s' '{\"protocols\":[2,1],\"restore_hostname\":true,\"cached_copy_memory\":true}'",
         );
         require_restore_hostname(&new).await.unwrap();
+        require_cached_copy_memory(&new).await.unwrap();
     }
 
     #[cfg(all(unix, feature = "net"))]
@@ -2628,6 +2651,10 @@ mod tests {
         };
         let mut bound = SandboxConfig::default();
         bound.deferred_command_bindings.cmd.insert("ARGS".into());
+        let cached_copy = SandboxConfig {
+            restore_memory_mode: crate::sandbox::RestoreMemoryMode::CachedCopy,
+            ..Default::default()
+        };
 
         for (field, config, refusal) in [
             (
@@ -2639,6 +2666,11 @@ mod tests {
                 "deferred_command_bindings",
                 &bound,
                 "deferred command bindings",
+            ),
+            (
+                "cached_copy_memory",
+                &cached_copy,
+                "cached copy memory restore",
             ),
         ] {
             for advertised in [false, true] {

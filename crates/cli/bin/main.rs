@@ -822,6 +822,7 @@ fn own_launch_capabilities() -> microsandbox_runtime::launch::LaunchCapabilities
         deferred_command_bindings: true,
         restored_exec_limits: true,
         restore_hostname: true,
+        cached_copy_memory: true,
     }
 }
 
